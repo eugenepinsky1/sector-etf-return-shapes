@@ -2,15 +2,16 @@
 
 Usage: python sector_shapes.py DATA_DIR OUT_DIR
 DATA_DIR holds one CSV per ticker (Date, Open, High, Low, Close, Adj Close, Volume).
-Needs numpy, pandas, scipy, matplotlib and POT (pip install pot).
+Needs numpy, pandas, scipy, matplotlib and numba.
 """
 import json, os, sys, warnings
 import numpy as np, pandas as pd
 import matplotlib; matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import ot
+from numba import njit
 from scipy.cluster.hierarchy import linkage, cophenet, dendrogram, fcluster
 from scipy.spatial.distance import pdist, squareform
+from scipy.optimize import minimize
 from scipy.stats import spearmanr, norm, binomtest
 warnings.filterwarnings("ignore")
 
@@ -143,14 +144,41 @@ def comove_tree(X, me):
 def balance(W):
     n = len(W) + 1; sz = np.r_[np.ones(n), W[:, 3]]
     return sum(abs(sz[int(a)] - sz[int(b)]) for a, b in W[:, :2]) / ((n - 1) * (n - 2) / 2), W[:, 3].sum() / (n * (n + 1) / 2 - 1)
-_g = np.random.default_rng(0)
-def gw(C1, C2, starts=6, plan=False):
-    n = len(C1); p = np.ones(n) / n; best, P = np.inf, None
-    for s in range(starts):
-        G0 = None if s == 0 else (np.eye(n) / n if s == 1 else np.eye(n)[_g.permutation(n)] / n)
-        G, l = ot.gromov.gromov_wasserstein(C1, C2, p, p, "square_loss", G0=G0, log=True)
-        if l["gw_dist"] < best: best, P = l["gw_dist"], G
-    d = 0.5 * np.sqrt(max(best, 0)); return (d, P) if plan else d
+@njit
+def _best(A, B):
+    """Smallest sum over pairs of (A[i,j]-B[s(i),s(j)])^2 over permutations s, by branch and bound; exact."""
+    n = len(A); s = np.arange(n); best = s.copy(); bv = 0.0
+    for i in range(n):
+        for j in range(i): bv += (A[i, j] - B[i, j]) ** 2
+    imp = True                                        # pairwise exchanges give a good first bound
+    while imp:
+        imp = False
+        for a in range(n):
+            for b in range(a):
+                s[a], s[b] = s[b], s[a]; v = 0.0
+                for i in range(n):
+                    for j in range(i): v += (A[i, j] - B[s[i], s[j]]) ** 2
+                if v < bv - 1e-12: bv = v; best[:] = s; imp = True
+                else: s[a], s[b] = s[b], s[a]
+    cur = np.full(n, -1); used = np.zeros(n, np.bool_); cost = np.zeros(n + 1); k = 0
+    while k >= 0:
+        c = cur[k]
+        if c >= 0: used[c] = False
+        c += 1; go = False
+        while c < n:
+            if not used[c]:
+                v = cost[k]
+                for j in range(k): v += (A[k, j] - B[c, cur[j]]) ** 2
+                if v < bv - 1e-12: go = True; break
+            c += 1
+        if not go: cur[k] = -1; k -= 1; continue
+        cur[k] = c; used[c] = True; cost[k + 1] = v
+        if k == n - 1: bv = v; best[:] = cur
+        else: k += 1; cur[k] = -1
+    return bv, best
+def gw(C1, C2, plan=False):
+    """Gromov-Wasserstein distance of two ultrametrics with equal leaf masses: attained at a renaming of leaves."""
+    v, s = _best(C1, C2); d = 0.5 * np.sqrt(2 * v) / len(C1); return (d, s) if plan else d
 def dists(u, v, nrm):
     a, b = (u[1][0], v[1][0]) if nrm else (1, 1)
     return np.array([np.abs(u[1] / a - v[1] / b).mean(), gw(u[2] / a, v[2] / b), 0.5 * np.sqrt(((u[2] / a - v[2] / b) ** 2).mean())])
@@ -279,6 +307,17 @@ a.fill_between(YRS, 0 * YRS, q95, color="#e2e2e2", lw=0, label="Range expected f
 a.plot(YRS[s_], M["spread"][s_], "D", mfc="white", mec="black", mew=1.4, ms=7, label="Above noise range"); a.set_ylim(0, 2.1); a.set_ylabel("Spread of sectors in\n(G, K), standard errors"); a.legend(loc="lower center", bbox_to_anchor=(.5, 1.0), ncols=3)
 a.set_xticks(range(1999, 2027, 3)); a.set_xlim(1998.3, 2026.7); [letter(x, l, -.1) for x, l in zip(ax, "abc")]; save(fig, "fig_by_year.png")
 
+SHIFT = {}
+def spaced(W, gap, name):
+    """Copy of W for drawing only: heights moved as little as possible so that every merge lies at least `gap` above its children."""
+    W = W.copy(); h = W[:, 2].copy(); n = len(W) + 1; con = []
+    for k, (a, b) in enumerate(W[:, :2].astype(int)):
+        for c in (a, b):
+            g = np.zeros(len(h)); g[k] = 1
+            if c >= n: g[c - n] = -1
+            con.append(g)
+    G = np.array(con); f = minimize(lambda x: ((x - h) ** 2).sum(), np.arange(1, len(h) + 1) * gap + h, jac=lambda x: 2 * (x - h), method="SLSQP", constraints=dict(type="ineq", fun=lambda x: G @ x - gap, jac=lambda x: G), options=dict(maxiter=500, ftol=1e-12))
+    assert (G @ f.x - gap).min() > -1e-6; SHIFT[name] = max(SHIFT.get(name, 0), float(np.abs(f.x - h).max())); W[:, 2] = f.x; return W
 def leaves(W, k, n):
     lv, st = [], [k]
     while st:
@@ -287,11 +326,12 @@ def leaves(W, k, n):
 fig, ax = plt.subplots(2, 1, figsize=(7, 5.6)); fig.subplots_adjust(hspace=.42, left=.08, right=.99, top=.95, bottom=.08)
 for a, o, tt, l in ((ax[0], M, "MAD: (G, K)", "a"), (ax[1], L, r"L-moments: ($\tau_3$, $\tau_4$)", "b")):
     W, hvy = o["W"], o["heavy"]
-    dendrogram(W, labels=[str(y) for y in YRS], ax=a, link_color_func=lambda k: "black" if hvy[leaves(W, k, NY)].any() else "#9a9a9a", leaf_rotation=90, leaf_font_size=8)
+    W = spaced(W, .035 * W[-1, 2], "years"); dendrogram(W, labels=[str(y) for y in YRS], ax=a, link_color_func=lambda k: "black" if hvy[leaves(W, k, NY)].any() else "#9a9a9a", leaf_rotation=90, leaf_font_size=8)
     [c.set_linewidth(1.5) for c in a.collections]; a.set_title(tt); a.set_ylabel("Merge height"); a.spines["bottom"].set_visible(False); a.tick_params(axis="x", length=0); a.set_ylim(0, W[-1, 2] * 1.05); letter(a, l, -.08)
 save(fig, "fig_tree_of_years.png")
 
-def balls(a, W, names=True, s=62, lw=1.8, fs=8):
+def balls(a, W, names=True, s=62, lw=1.8, fs=8, gap=0, tag=""):
+    if gap: W = spaced(W, gap, tag)
     dd = dendrogram(W, labels=SEC, ax=a, link_color_func=lambda k: "#555555", leaf_rotation=90, leaf_font_size=fs, no_labels=False); [c.set_linewidth(lw) for c in a.collections]
     a.scatter(5 + 10 * np.arange(9), np.zeros(9), s=s, c=[ETF[t][0] for t in dd["ivl"]], edgecolors="white", linewidths=.5, zorder=5, clip_on=False); a.tick_params(axis="x", length=0, pad=6 if names else 2); a.spines["bottom"].set_visible(False)
     if not names: a.set_xticks([])
@@ -300,15 +340,15 @@ Y3 = (2019, 2020, 2026); fig, ax = plt.subplots(2, 3, figsize=(7, 4.8)); fig.sub
 for r, me in enumerate(("ward", "single")):
     Ws = [TREES["mad", me, False]["tr"][I[y]][0] for y in Y3]
     for c, (y, W) in enumerate(zip(Y3, Ws)):
-        a = ax[r, c]; balls(a, W); a.set_ylim(0, max(w[-1, 2] for w in Ws) * 1.06)
+        a = ax[r, c]; top = max(w[-1, 2] for w in Ws) * 1.1; balls(a, W, gap=.055 * top, tag="example_" + me); a.set_ylim(0, top)
         if r == 0: a.set_title(str(y), pad=8)
         if c: a.set_yticklabels([])
         else: a.set_ylabel(("Ward" if r == 0 else "Single") + " linkage\nmerge height (std. errors)"); letter(a, "ab"[r], -.28, 1.06)
 save(fig, "fig_example_trees.png")
 def gallery(key, name, yl):
-    tr = TREES[key]["tr"]; top = max(t[1][0] for t in tr) * 1.06; fig, ax = plt.subplots(4, 7, figsize=(7, 5.6)); fig.subplots_adjust(left=.075, right=.995, top=.965, bottom=.09, wspace=.1, hspace=.32)
+    tr = TREES[key]["tr"]; top = max(t[1][0] for t in tr) * 1.1; fig, ax = plt.subplots(4, 7, figsize=(7, 6.6)); fig.subplots_adjust(left=.075, right=.995, top=.965, bottom=.09, wspace=.1, hspace=.32)
     for i, (a, y, t) in enumerate(zip(ax.flat, YRS, tr)):
-        balls(a, t[0], False, 20, 1.1); a.set_ylim(0, top); a.set_title(str(y), fontsize=8, pad=2)
+        balls(a, t[0], False, 20, 1.1, gap=.06 * top, tag=name); a.set_ylim(0, top); a.set_title(str(y), fontsize=8, pad=2)
         if i % 7: a.set_yticklabels([])
     h = [plt.Line2D([], [], marker="o", ls="", ms=5, color=ETF[t][0], label=t) for t in SEC]; fig.legend(handles=h, loc="lower center", ncols=9, bbox_to_anchor=(.53, 0), handletextpad=.1, columnspacing=1.2); fig.supylabel(yl, fontsize=9, x=0); save(fig, name)
 gallery(("mad", "ward", False), "fig_gallery_shape.png", "Merge height (standard errors)"); gallery(("comove", "average", False), "fig_gallery_comove.png", "Merge height (correlation distance)")
@@ -321,12 +361,12 @@ for c, (key, tt) in enumerate(((("mad", "average", False), "Shape trees"), (("co
     b_.axvline(t["q"][1] / nf, color="black", lw=.9, ls=":", label="95% of noise"); b_.set_xlabel("GW distance / median noise"); b_.set_ylabel("Density"); letter(b_, "cd"[c], -.16)
 ax[1, 1].legend(loc="upper right"); save(fig, "fig_gw.png")
 
-ta, tb = [TREES["comove", "average", False]["tr"][I[y]] for y in PAIR]; dg, P = gw(ta[2], tb[2], 40, True); fig, ax = plt.subplots(1, 3, figsize=(7, 2.7), gridspec_kw=dict(width_ratios=[1, 1, 1.05])); fig.subplots_adjust(left=.075, right=.97, top=.88, bottom=.17, wspace=.42)
-top = max(ta[1][0], tb[1][0]) * 1.06; ords = []
-for a, t, y, l in zip(ax, (ta, tb), PAIR, "ab"): dd = balls(a, t[0], fs=7); ords.append([SEC.index(s) for s in dd["ivl"]]); a.set_ylim(0, top); a.set_title(str(y)); letter(a, l, -.26)
-ax[0].set_ylabel("Merge height (corr. distance)"); a = ax[2]; im = a.imshow(9 * P[np.ix_(*ords)], cmap="Greys", vmin=0, vmax=1); a.set_xticks(range(9), [SEC[i] for i in ords[1]], rotation=90); a.set_yticks(range(9), [SEC[i] for i in ords[0]])
-a.set_xlabel(str(PAIR[1])); a.set_ylabel(str(PAIR[0])); a.set_title("Matching"); [s.set_visible(True) for s in a.spines.values()]; letter(a, "c", -.4); cb = fig.colorbar(im, ax=a, shrink=.8, pad=.04); cb.set_label("Share of sector mass", fontsize=7); save(fig, "fig_gw_matching.png")
-RES["pair_plan"] = dict(pair=PAIR, gw=float(dg), diag=float(np.trace(P)), label=float(.5 * np.sqrt(((ta[2] - tb[2]) ** 2).mean())))
+ta, tb = [TREES["comove", "average", False]["tr"][I[y]] for y in PAIR]; dg, sg = gw(ta[2], tb[2], True); P = np.eye(9)[sg]; fig, ax = plt.subplots(1, 3, figsize=(7, 2.7), gridspec_kw=dict(width_ratios=[1, 1, 1.05])); fig.subplots_adjust(left=.075, right=.97, top=.88, bottom=.17, wspace=.42)
+top = max(ta[1][0], tb[1][0]) * 1.1; ords = []
+for a, t, y, l in zip(ax, (ta, tb), PAIR, "ab"): dd = balls(a, t[0], fs=7, gap=.055 * top, tag="match"); ords.append([SEC.index(s) for s in dd["ivl"]]); a.set_ylim(0, top); a.set_title(str(y)); letter(a, l, -.26)
+ax[0].set_ylabel("Merge height (corr. distance)"); a = ax[2]; a.imshow(P[np.ix_(*ords)], cmap="Greys", vmin=0, vmax=1); a.set_xticks(range(9), [SEC[i] for i in ords[1]], rotation=90); a.set_yticks(range(9), [SEC[i] for i in ords[0]])
+a.set_xlabel(str(PAIR[1])); a.set_ylabel(str(PAIR[0])); a.set_title("Matching"); [s.set_visible(True) for s in a.spines.values()]; letter(a, "c", -.4); save(fig, "fig_gw_matching.png")
+RES["pair_plan"] = dict(pair=PAIR, gw=float(dg), matches={SEC[i]: SEC[j] for i, j in enumerate(sg)}, label=float(.5 * np.sqrt(((ta[2] - tb[2]) ** 2).mean())))
 
 fig, ax = plt.subplots(2, 1, figsize=(7, 4.4), sharex=True); fig.subplots_adjust(hspace=.18, left=.1, right=.99, top=.92, bottom=.08)
 for a, k, yl in ((ax[0], 1, "MAD kurtosis, K"), (ax[1], 0, "MAD skewness, G")):
@@ -337,5 +377,21 @@ ax[0].legend(loc="lower center", bbox_to_anchor=(.5, 1.0), ncols=2); ax[1].set_x
 fig, a = plt.subplots(figsize=(7, 2.7)); k0, k1 = VOL["raw"]["m"][:, 1], VOL["ew94"]["m"][:, 1]; a.vlines(YRS, k1, k0, color="#cccccc", lw=2, zorder=1)
 a.plot(YRS, k0, "o", color="black", ms=5, label="Actual returns"); a.plot(YRS, k1, "o", mfc="white", mec="black", ms=5, label="Volatility-adjusted returns"); a.axhline(RES["K_normal"], color="#999", lw=.8, ls=":", label="Normal distribution")
 a.set_ylabel("MAD kurtosis, K\n(mean of nine sectors)"); a.set_xticks(range(1999, 2027, 3)); a.set_xlim(1998.3, 2026.7); a.legend(loc="lower center", bbox_to_anchor=(.5, 1.0), ncols=3); save(fig, "fig_volatility.png")
+# two small trees used as a running example
+def toy(a, heights, order, title, new=None):
+    n = 4; (x1, x2) = (order[0], order[1]); xs = {k: i for i, k in enumerate(order)}; a.set_xlim(-.6, 3.6); a.set_ylim(0, 4.7); lw = 1.8
+    def join(p, q, h, hp, hq): a.plot([p, p, q, q], [hp, h, h, hq], color="#555555", lw=lw, solid_joinstyle="miter", solid_capstyle="butt"); a.text((p + q) / 2 + (0 if h == 4 else .1), h + .08, f"{h:g}", ha="center" if h == 4 else "left", va="bottom", fontsize=8); return (p + q) / 2
+    if heights == (4, 2, 1): l = join(0, 1, 1, 0, 0); r_ = join(2, 3, 2, 0, 0); join(l, r_, 4, 1, 2)
+    else: r_ = join(2, 3, 1, 0, 0); m = join(1, r_, 3, 0, 1); join(0, m, 4, 0, 3)
+    a.scatter(range(4), [0] * 4, s=150, c="white", edgecolors="black", linewidths=1.1, zorder=5, clip_on=False)
+    for i, k in enumerate(new or order): a.text(i, 0, k, ha="center", va="center", fontsize=8, zorder=6)
+    a.set_xticks([]); a.set_yticks(range(5)); a.spines["bottom"].set_visible(False); a.set_title(title, pad=6)
+fig, ax = plt.subplots(1, 3, figsize=(7, 2.3)); fig.subplots_adjust(left=.07, right=.99, top=.86, bottom=.07, wspace=.2)
+toy(ax[0], (4, 2, 1), "ABCD", "Tree $T$ (balanced)"); toy(ax[1], (4, 3, 1), "ABCD", "Tree $T'$ (caterpillar)"); toy(ax[2], (4, 3, 1), "ABCD", "$T'$ after the best renaming", "CDAB"); ax[0].set_ylabel("Merge height")
+for a, l in zip(ax, "abc"): letter(a, l, -.14, 1.06)
+save(fig, "fig_toy_trees.png")
+UT = np.array([[0, 1, 4, 4], [1, 0, 4, 4], [4, 4, 0, 2], [4, 4, 2, 0]], float); UV = np.array([[0, 4, 4, 4], [4, 0, 3, 3], [4, 3, 0, 1], [4, 3, 1, 0]], float)
+RES["toy"] = dict(dH=float(np.abs(np.array([4, 2, 1]) - [4, 3, 1]).mean()), dC=float(.5 * np.sqrt(((UT - UV) ** 2).mean())), dGW=float(gw(UT, UV)), renaming=gw(UT, UV, True)[1].tolist())
+RES["draw_shift"] = SHIFT
 json.dump(RES, open(os.path.join(OUT, "results.json"), "w"), indent=1, default=float)
 print("finished")
