@@ -30,7 +30,7 @@ cores) and `plot_simulation.py` draws its figure. Random seeds are fixed.
 
 Daily prices come from [Yahoo Finance](https://finance.yahoo.com) through the
 [`yfinance`](https://github.com/ranaroussi/yfinance) package. The paper uses a download of
-24 December 2026. The price files are not included; see `data/README.md`.
+1 January 2027, with prices through 31 December 2026. The price files are not included; see `data/README.md`.
 
 ## Contents
 

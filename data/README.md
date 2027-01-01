@@ -9,5 +9,5 @@ Each file needs these columns, with one row per trading day:
 
     Date,Open,High,Low,Close,Adj Close,Volume
 
-The paper uses 22 December 1998 to 23 December 2026. Adjusted closes are revised
+The paper uses 22 December 1998 to 31 December 2026 (downloaded on 1 January 2027). Adjusted closes are revised
 when dividends are paid, so files downloaded later can give slightly different numbers.

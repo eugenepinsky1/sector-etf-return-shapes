@@ -2,3 +2,4 @@ data/*.csv
 output/
 tables/
 __pycache__/
+data.zip

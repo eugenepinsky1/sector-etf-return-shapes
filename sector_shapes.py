@@ -289,7 +289,7 @@ def maps(A, name, xl, yl, xlim, ylim, xt, yt, ref):
     for a, y, v in zip(ax.flat, YRS, A):
         a.axvline(0, color="#ccc", lw=.6, zorder=0); a.axhline(ref, color="#ccc", lw=.6, ls="--", zorder=0)
         for t in SEC + ["SPY"]: a.scatter(*v[T.index(t)], marker=ETF[t][1], color=ETF[t][0], s=42 if t == "SPY" else 17, lw=0, label=t, zorder=4 if t == "SPY" else 3)
-        a.set_title(str(y) + (" (to Dec 23)" if y == 2026 else ""), fontsize=8, pad=2); a.set_xlim(xlim); a.set_ylim(ylim); a.set_xticks(xt); a.set_yticks(yt); a.set_xticklabels([f"{x:g}".replace("-", "−") for x in xt])
+        a.set_title(str(y), fontsize=8, pad=2); a.set_xlim(xlim); a.set_ylim(ylim); a.set_xticks(xt); a.set_yticks(yt); a.set_xticklabels([f"{x:g}".replace("-", "−") for x in xt])
     fig.supxlabel(xl, fontsize=9, y=.095); fig.supylabel(yl, fontsize=9, x=0); h, l = ax.flat[0].get_legend_handles_labels(); q = [9] + list(range(9))
     fig.legend([h[k] for k in q], [l[k] for k in q], loc="lower center", ncols=10, bbox_to_anchor=(.53, 0), handletextpad=.1, columnspacing=1.0); save(fig, name)
 def lim(A, k, pad=.06): lo, hi = A[..., k].min(), A[..., k].max(); r = hi - lo; return lo - pad * r, hi + pad * r
